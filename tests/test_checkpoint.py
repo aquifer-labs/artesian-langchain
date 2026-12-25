@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for ArtesianSaver — command construction and checkpoint tuple mapping.
-
-The ArtesianClient is mocked so no live artesian binary or backend is needed.
-"""
+"""Tests for ArtesianSaver — governed session JSON payload checkpointing."""
 
 from __future__ import annotations
 
+import json
+import subprocess
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from artesian_langchain.checkpoint import ArtesianSaver
+from artesian_langchain.checkpoint import CHECKPOINT_SCHEMA, WRITE_SCHEMA, ArtesianSaver
+from artesian_langchain.client import ArtesianClient, ArtesianError
 
 
 def _make_config(thread_id: str, checkpoint_id: str | None = None) -> dict[str, Any]:
@@ -25,11 +25,21 @@ def _make_checkpoint(checkpoint_id: str = "cp-1") -> dict[str, Any]:
     return {
         "v": 1,
         "id": checkpoint_id,
-        "ts": "2026-01-01T00:00:00+00:00",
+        "ts": "2026-12-25T10:00:00Z",
         "channel_values": {"key": "val"},
         "channel_versions": {},
         "versions_seen": {},
         "updated_channels": None,
+    }
+
+
+def _make_metadata() -> dict[str, Any]:
+    return {
+        "source": "input",
+        "step": 0,
+        "parents": {},
+        "run_id": "",
+        "counters_since_delta_snapshot": {},
     }
 
 
@@ -40,148 +50,159 @@ class TestArtesianSaver:
 
     @pytest.fixture()
     def saver(self, mock_client: MagicMock) -> ArtesianSaver:
-        return ArtesianSaver(client=mock_client, agent_id_prefix="test-lg")
+        return ArtesianSaver(
+            client=mock_client,
+            agent_id_prefix="test-lg",
+            branch="review",
+            project="demo",
+        )
 
-    def test_put_calls_session_checkpoint(
+    def test_put_writes_governed_json_payload_without_hex(
         self, saver: ArtesianSaver, mock_client: MagicMock
     ) -> None:
-        summary = {
-            "key": {"user_id": "", "session_id": "cp-1", "task_id": "thread-42"},
-            "updated_at": "2026-01-01T00:00:00Z",
-            "handed_off_from": None,
-            "entry_count": 1,
-            "token_count": None,
+        mock_client.session_checkpoint.return_value = {
+            "status": "admitted",
+            "revision": "rev-1",
+            "packet": {"session": {"session_id": "thread-42", "task_id": "cp-1"}},
         }
-        mock_client.session_checkpoint.return_value = summary
 
-        config = _make_config("thread-42")
-        checkpoint = _make_checkpoint("cp-1")
-        meta = {
-            "source": "input",
-            "step": 0,
-            "parents": {},
-            "run_id": "",
-            "counters_since_delta_snapshot": {},
-        }
-        new_config = saver.put(config, checkpoint, meta, {})
+        new_config = saver.put(
+            _make_config("thread-42"),
+            _make_checkpoint("cp-1"),
+            _make_metadata(),
+            {},
+        )
+        kwargs = mock_client.session_checkpoint.call_args[1]
+        assert kwargs["agent_id"] == "test-lg:thread-42"
+        assert kwargs["session_id"] == "thread-42"
+        assert kwargs["task_id"] == "cp-1"
+        assert kwargs["branch"] == "review"
+        assert kwargs["request_id"] == "lg-cp-thread-42-cp-1"
+        assert kwargs["entry_id"] == "cp-1"
+        assert kwargs["project"] == "demo"
+        assert kwargs["expected_revision"] is None
+        assert "payload:" not in kwargs["current_task"]
 
-        mock_client.session_checkpoint.assert_called_once()
-        call_kwargs = mock_client.session_checkpoint.call_args[1]
-        assert call_kwargs["agent_id"] == "test-lg:thread-42"
-        assert call_kwargs["task_id"] == "cp-1"
-        # current_task encodes the checkpoint blob
-        assert "checkpoint:cp-1" in call_kwargs["current_task"]
-        assert "payload" in call_kwargs["current_task"]
+        payload = json.loads(kwargs["entry_content"])
+        assert payload["schema"] == CHECKPOINT_SCHEMA
+        assert payload["checkpoint_id"] == "cp-1"
+        assert payload["checkpoint"]["channel_values"] == {"key": "val"}
 
         assert new_config["configurable"]["thread_id"] == "thread-42"
         assert new_config["configurable"]["checkpoint_id"] == "cp-1"
 
-    def test_put_writes_calls_memory_store(
+        # Second checkpoint chains expected_revision cleanly
+        mock_client.session_checkpoint.return_value = {"status": "admitted", "revision": "rev-2"}
+        saver.put(_make_config("thread-42"), _make_checkpoint("cp-2"), _make_metadata(), {})
+        assert mock_client.session_checkpoint.call_args[1]["expected_revision"] == "rev-1"
+
+    def test_put_writes_stores_json_with_unique_node_ids(
         self, saver: ArtesianSaver, mock_client: MagicMock
     ) -> None:
         mock_client.memory_store.return_value = {"id": "x", "node_id": "y"}
-        config = _make_config("thread-42", "cp-1")
-        saver.put_writes(config, [("channel_a", {"data": 1}), ("channel_b", "text")], "task-0")
-
+        saver.put_writes(
+            _make_config("thread-42", "cp-1"),
+            [("channel_a", {"data": 1}), ("channel_b", "text")],
+            "task-0",
+        )
         assert mock_client.memory_store.call_count == 2
         first_call = mock_client.memory_store.call_args_list[0]
-        content = first_call[0][0]
-        assert "write:channel=channel_a" in content
-        tags = first_call[1]["tags"]
-        assert "langgraph-write" in tags
-        assert "thread:thread-42" in tags
+        second_call = mock_client.memory_store.call_args_list[1]
+        rec1 = json.loads(first_call[0][0])
+        assert rec1["schema"] == WRITE_SCHEMA
+        assert rec1["channel"] == "channel_a"
+        assert rec1["value"] == {"data": 1}
+        assert first_call[1]["node_id"] != second_call[1]["node_id"]
+        assert "event_start" in first_call[1]
+        assert first_call[1]["project"] == "demo"
 
-    def test_get_tuple_returns_checkpoint_tuple(
+    def test_get_tuple_decodes_governed_snapshot_entry(
         self, saver: ArtesianSaver, mock_client: MagicMock
     ) -> None:
-        # Build a packet that embeds a serializable checkpoint
-        checkpoint = _make_checkpoint("cp-9")
-        metadata = {
-            "source": "input",
-            "step": 0,
-            "parents": {},
-            "run_id": "",
-            "counters_since_delta_snapshot": {},
+        encoded = saver._encode_checkpoint_envelope(
+            "thread-1", "cp-9", _make_checkpoint("cp-9"), _make_metadata()
+        )
+        mock_client.session_resume.return_value = {
+            "revision": "rev-9",
+            "packet": {
+                "session": {"session_id": "thread-1", "task_id": "thread-1", "user_id": ""},
+                "snapshot": {"entries": [{"id": "cp-9", "content": encoded}]},
+            },
         }
-        type_str, payload_bytes = saver.serde.dumps_typed((checkpoint, metadata))
-        payload_hex = payload_bytes.hex()
-        encoded = f"checkpoint:cp-9:type:{type_str}:payload:{payload_hex}"
-
-        packet: dict[str, Any] = {
-            "session": {"session_id": "cp-9", "task_id": "thread-1", "user_id": ""},
-            "restored_working_state": encoded,
-            "goal": None,
-            "invariants": [],
-            "sources": [],
-            "schema": [],
-            "snapshot": {"schema": [], "budget_tokens": 4096, "token_count": 0, "entries": []},
-        }
-        mock_client.session_resume.return_value = packet
-
-        config = _make_config("thread-1")
-        result = saver.get_tuple(config)
-
-        mock_client.session_resume.assert_called_once_with("thread-1", user_id=None)
+        result = saver.get_tuple(_make_config("thread-1"))
+        mock_client.session_resume.assert_called_once_with(
+            "thread-1", user_id=None, branch="review"
+        )
         assert result is not None
         assert result.config["configurable"]["thread_id"] == "thread-1"
-        # The decoded checkpoint should have the original channel values
-        assert result.checkpoint.get("channel_values") == {"key": "val"}
+        assert result.config["configurable"]["checkpoint_id"] == "cp-9"
+        assert result.checkpoint["channel_values"] == {"key": "val"}
+
+    def test_get_tuple_decodes_non_json_serde_envelope(
+        self, saver: ArtesianSaver, mock_client: MagicMock
+    ) -> None:
+        checkpoint = _make_checkpoint("cp-bin")
+        checkpoint["channel_values"] = {"raw": b"abc"}
+        encoded = saver._encode_checkpoint_envelope(
+            "thread-b", "cp-bin", checkpoint, _make_metadata()
+        )
+        mock_client.session_resume.return_value = {
+            "session": {"session_id": "thread-b", "task_id": "thread-b"},
+            "entry_content": encoded,
+        }
+        result = saver.get_tuple(_make_config("thread-b"))
+        assert result is not None
+        assert result.checkpoint["channel_values"] == {"raw": b"abc"}
 
     def test_get_tuple_returns_none_when_no_session(
         self, saver: ArtesianSaver, mock_client: MagicMock
     ) -> None:
-        from artesian_langchain.client import ArtesianError
-
         mock_client.session_resume.side_effect = ArtesianError("not found", returncode=1)
-        result = saver.get_tuple(_make_config("thread-999"))
-        assert result is None
+        assert saver.get_tuple(_make_config("thread-999")) is None
 
-    def test_list_yields_checkpoint_tuples(
+    def test_list_yields_checkpoint_tuples_with_real_ts_and_limit(
         self, saver: ArtesianSaver, mock_client: MagicMock
     ) -> None:
-        sessions = [
-            {
-                "key": {"user_id": "u", "session_id": "s1", "task_id": "t1"},
-                "updated_at": "2026-01-01T00:00:00Z",
-                "handed_off_from": None,
-                "entry_count": 1,
-                "token_count": None,
-            },
-            {
-                "key": {"user_id": "u", "session_id": "s2", "task_id": "t2"},
-                "updated_at": "2026-01-02T00:00:00Z",
-                "handed_off_from": None,
-                "entry_count": 2,
-                "token_count": 500,
-            },
+        mock_client.session_list.return_value = [
+            {"key": {"user_id": "u", "session_id": "s1", "task_id": "t1"}},
+            {"key": {"user_id": "u", "session_id": "s2", "task_id": "t2"}},
         ]
-        mock_client.session_list.return_value = sessions
-
-        config = _make_config("t1")
-        results = list(saver.list(config))
-
-        mock_client.session_list.assert_called_once_with(task_id="t1")
-        assert len(results) == 2
+        results = list(saver.list(_make_config("t1"), limit=1))
+        assert len(results) == 1
         assert results[0].config["configurable"]["thread_id"] == "t1"
+        assert not results[0].checkpoint["ts"].startswith("1970-")
+
+    @patch("subprocess.run")
+    def test_mocked_cli_roundtrip_integration(self, mock_run: MagicMock) -> None:
+        completed = MagicMock(spec=subprocess.CompletedProcess)
+        completed.returncode = 0
+        completed.stderr = ""
+        completed.stdout = json.dumps({"status": "admitted", "revision": "rev-1"})
+        mock_run.return_value = completed
+
+        saver = ArtesianSaver(client=ArtesianClient(project="proj"), branch="main")
+        saver.put(_make_config("th-1"), _make_checkpoint("cp-1"), _make_metadata(), {})
+        cp_cmd = mock_run.call_args[0][0]
+        assert cp_cmd[:3] == ["artesian", "session", "checkpoint"]
+        entry_json = cp_cmd[cp_cmd.index("--entry-content") + 1]
+        assert json.loads(entry_json)["schema"] == CHECKPOINT_SCHEMA
+
+        completed.stdout = json.dumps(
+            {
+                "revision": "rev-1",
+                "session": {"session_id": "th-1", "task_id": "th-1"},
+                "restored_working_state": entry_json,
+            }
+        )
+        tup = saver.get_tuple(_make_config("th-1"))
+        res_cmd = mock_run.call_args[0][0]
+        assert res_cmd[:4] == ["artesian", "session", "resume", "th-1"]
+        assert "--branch" in res_cmd and "main" in res_cmd
+        assert tup is not None
+        assert tup.checkpoint["channel_values"] == {"key": "val"}
 
     @pytest.mark.asyncio
     async def test_aput_delegates(self, saver: ArtesianSaver, mock_client: MagicMock) -> None:
-        summary = {
-            "key": {"user_id": "", "session_id": "cp-1", "task_id": "t1"},
-            "updated_at": "2026-01-01T00:00:00Z",
-            "handed_off_from": None,
-            "entry_count": 1,
-            "token_count": None,
-        }
-        mock_client.session_checkpoint.return_value = summary
-        config = _make_config("t1")
-        checkpoint = _make_checkpoint("cp-1")
-        meta = {
-            "source": "input",
-            "step": 0,
-            "parents": {},
-            "run_id": "",
-            "counters_since_delta_snapshot": {},
-        }
-        await saver.aput(config, checkpoint, meta, {})
+        mock_client.session_checkpoint.return_value = {"status": "admitted", "revision": "rev-1"}
+        await saver.aput(_make_config("t1"), _make_checkpoint("cp-1"), _make_metadata(), {})
         mock_client.session_checkpoint.assert_called_once()

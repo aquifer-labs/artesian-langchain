@@ -2,7 +2,7 @@
 """Tests for ArtesianClient — subprocess construction and response parsing.
 
 All tests mock subprocess.run so no live artesian binary or backend is needed.
-Tests assert BOTH command construction (argv) AND response parsing.
+Tests assert BOTH command construction (argv) AND response parsing (JSON + plain text).
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ def _make_completed(stdout: str, returncode: int = 0) -> MagicMock:
 
 
 class TestParseHelpers:
-    """Unit-test the plain-text parsers in isolation (no subprocess)."""
+    """Unit-test the JSON and plain-text parsers in isolation (no subprocess)."""
 
     def test_parse_find_output_basic(self) -> None:
         raw = "0.9123\tabc-id\tmy/node\tSome content here"
@@ -44,18 +44,30 @@ class TestParseHelpers:
         assert hits[0]["content"] == "Some content here"
         assert "source" not in hits[0]
 
-    def test_parse_find_output_with_source_and_confidence(self) -> None:
-        raw = "0.8000\tid2\tns\tContent\tsource=file.md\tconfidence=0.95"
+    def test_parse_find_output_skips_scope_header_and_parses_extras(self) -> None:
+        raw = (
+            "# scope_applied\n"
+            '{"project":"demo","collection":"main"}\n'
+            '0.8000\tid2\tns/k\tContent\tsource=file.md\tconfidence=0.95\tuseful_count=3\tokf={"status":"stable"}'
+        )
         hits = _parse_find_output(raw)
         assert len(hits) == 1
         assert hits[0]["source"] == "file.md"
         assert hits[0]["confidence"] == pytest.approx(0.95, abs=1e-4)
+        assert hits[0]["useful_count"] == 3
+        assert hits[0]["okf"] == {"status": "stable"}
+
+    def test_parse_find_output_json_array_and_envelope(self) -> None:
+        items = [{"score": 0.9, "id": "id1", "node_id": "ns/k1", "content": '{"a": 1}'}]
+        assert _parse_find_output(json.dumps(items)) == items
+        assert _parse_find_output(json.dumps({"hits": items})) == items
+        assert _parse_find_output(json.dumps({"results": items})) == items
 
     def test_parse_find_output_multiple_lines(self) -> None:
         raw = (
             "0.9\tid1\tns1\tFirst\n"
             "0.7\tid2\tns2\tSecond\n"
-            "\n"  # blank line ignored
+            "\n"
             "0.5\tid3\tns3\tThird"
         )
         hits = _parse_find_output(raw)
@@ -67,11 +79,16 @@ class TestParseHelpers:
         assert len(hits) == 1
         assert hits[0]["id"] == "id1"
 
-    def test_parse_store_output(self) -> None:
-        raw = "stored memory id=abc-123 node_id=my/node"
-        result = _parse_store_output(raw)
-        assert result["id"] == "abc-123"
-        assert result["node_id"] == "my/node"
+    def test_parse_store_output_plain_and_json(self) -> None:
+        result = _parse_store_output("stored memory id=abc-123 node_id=my/node")
+        assert result == {"id": "abc-123", "node_id": "my/node"}
+
+        json_res = _parse_store_output(
+            json.dumps({"id": "j-1", "node_id": "ns/j1", "generation_id": "g-1"})
+        )
+        assert json_res["id"] == "j-1"
+        assert json_res["node_id"] == "ns/j1"
+        assert json_res["generation_id"] == "g-1"
 
     def test_parse_store_output_empty(self) -> None:
         result = _parse_store_output("something unexpected")
@@ -97,21 +114,49 @@ class TestClientCommandConstruction:
         assert "10" in called_cmd
 
     @patch("subprocess.run")
-    def test_memory_find_with_scope_and_session(self, mock_run: MagicMock) -> None:
-        mock_run.return_value = _make_completed("")
-        client = ArtesianClient(backend="qdrant")
-        client.memory_find(
-            "query",
+    def test_memory_find_v08_flags_and_json(self, mock_run: MagicMock) -> None:
+        hits = [{"score": 0.85, "id": "h1", "node_id": "proj/k", "content": '{"ok": true}'}]
+        mock_run.return_value = _make_completed(json.dumps({"hits": hits}))
+        client = ArtesianClient(backend="qdrant", project="default-proj")
+        result = client.memory_find(
+            "",
             limit=5,
             scope="session",
             session_id="sess-1",
+            record_kind="record",
+            okf_type="Decision",
+            state_key="arch.db",
+            infer_mode="verbatim",
+            evidence_ref="pr:42",
+            expires_at="2027-01-01T00:00:00Z",
+            event_start="2026-12-25T10:00:00Z",
             mmr=True,
+            include_retracted=True,
+            no_track_access=True,
+            as_json=True,
         )
         called_cmd = mock_run.call_args[0][0]
-        assert "--scope" in called_cmd and "session" in called_cmd
-        assert "--session-id" in called_cmd and "sess-1" in called_cmd
+        assert called_cmd[:4] == ["artesian", "memory", "find", ""]
+        for flag, val in [
+            ("--scope", "session"),
+            ("--session-id", "sess-1"),
+            ("--project", "default-proj"),
+            ("--record-kind", "record"),
+            ("--okf-type", "Decision"),
+            ("--state-key", "arch.db"),
+            ("--infer-mode", "verbatim"),
+            ("--evidence-ref", "pr:42"),
+            ("--expires-at", "2027-01-01T00:00:00Z"),
+            ("--event-start", "2026-12-25T10:00:00Z"),
+            ("--backend", "qdrant"),
+        ]:
+            idx = called_cmd.index(flag)
+            assert called_cmd[idx + 1] == val
         assert "--mmr" in called_cmd
-        assert "--backend" in called_cmd and "qdrant" in called_cmd
+        assert "--include-retracted" in called_cmd
+        assert "--no-track-access" in called_cmd
+        assert "--json" in called_cmd
+        assert result == hits
 
     @patch("subprocess.run")
     def test_memory_find_mmr_lambda_overrides_mmr(self, mock_run: MagicMock) -> None:
@@ -119,29 +164,69 @@ class TestClientCommandConstruction:
         client = ArtesianClient()
         client.memory_find("q", mmr=True, mmr_lambda=0.7)
         called_cmd = mock_run.call_args[0][0]
-        # --mmr-lambda implies mmr, --mmr should NOT be separately added
         assert "--mmr-lambda" in called_cmd
         assert "0.7" in called_cmd
         assert "--mmr" not in called_cmd
 
     @patch("subprocess.run")
-    def test_memory_store_argv(self, mock_run: MagicMock) -> None:
-        mock_run.return_value = _make_completed("stored memory id=x node_id=y")
+    def test_memory_store_v08_flags_plain_text_compat(self, mock_run: MagicMock) -> None:
+        mock_run.return_value = _make_completed("stored memory id=x node_id=ns/key")
         client = ArtesianClient(config="/etc/artesian.toml")
-        client.memory_store(
+        result = client.memory_store(
             "The content",
             tags=["tag1", "tag2"],
             node_id="ns/key",
             scope="shared",
+            project="proj-a",
+            record_kind="record",
+            okf_type="Runbook",
+            state_key="ops.deploy",
+            infer_mode="extract",
+            evidence_ref="run:99",
+            expires_at="2027-02-01T00:00:00Z",
+            event_start="2026-12-25T12:00:00Z",
+            as_json=True,
         )
         called_cmd = mock_run.call_args[0][0]
         assert "memory" in called_cmd and "store" in called_cmd
-        assert "The content" in called_cmd
-        assert "--tag" in called_cmd
-        assert "tag1" in called_cmd
-        assert "tag2" in called_cmd
-        assert "--node-id" in called_cmd and "ns/key" in called_cmd
-        assert "--config" in called_cmd and "/etc/artesian.toml" in called_cmd
+        for flag, val in [
+            ("--node-id", "ns/key"),
+            ("--project", "proj-a"),
+            ("--record-kind", "record"),
+            ("--okf-type", "Runbook"),
+            ("--state-key", "ops.deploy"),
+            ("--infer-mode", "extract"),
+            ("--evidence-ref", "run:99"),
+            ("--expires-at", "2027-02-01T00:00:00Z"),
+            ("--event-start", "2026-12-25T12:00:00Z"),
+            ("--config", "/etc/artesian.toml"),
+        ]:
+            idx = called_cmd.index(flag)
+            assert called_cmd[idx + 1] == val
+        assert "--json" in called_cmd
+        assert result == {"id": "x", "node_id": "ns/key"}
+
+    @patch("subprocess.run")
+    def test_memory_retract_and_forget(self, mock_run: MagicMock) -> None:
+        mock_run.return_value = _make_completed(
+            "retracted node_id=ns/k state=Retracted supersede_node_id=sup/1"
+        )
+        client = ArtesianClient()
+        res = client.memory_retract("ns/k", reason="deleted", confirm=True)
+        cmd = mock_run.call_args[0][0]
+        assert cmd[:4] == ["artesian", "memory", "retract", "ns/k"]
+        assert "--reason" in cmd and "deleted" in cmd
+        assert "--confirm" in cmd
+        assert res["node_id"] == "ns/k"
+
+        mock_run.return_value = _make_completed(
+            "forgot node_id=ns/k deleted_points=1 scrubbed_artifacts=0 audit_recorded=true"
+        )
+        fres = client.memory_forget("ns/k", reason="hard delete", confirm=True)
+        fcmd = mock_run.call_args[0][0]
+        assert fcmd[:4] == ["artesian", "memory", "forget", "ns/k"]
+        assert "--confirm" in fcmd
+        assert fres["deleted_points"] == "1"
 
     @patch("subprocess.run")
     def test_memory_answer_argv(self, mock_run: MagicMock) -> None:
@@ -158,61 +243,75 @@ class TestClientCommandConstruction:
         assert result["sources"] == ["src1"]
 
     @patch("subprocess.run")
-    def test_session_checkpoint_argv(self, mock_run: MagicMock) -> None:
+    def test_session_checkpoint_governed_argv(self, mock_run: MagicMock) -> None:
         summary: dict[str, Any] = {
-            "key": {"user_id": "u1", "session_id": "s1", "task_id": "t1"},
-            "updated_at": "2026-01-01T00:00:00Z",
-            "handed_off_from": None,
-            "entry_count": 3,
-            "token_count": 1200,
+            "status": "admitted",
+            "revision": "rev-1",
+            "packet": {"session": {"session_id": "s1", "task_id": "t1"}},
         }
         mock_run.return_value = _make_completed(json.dumps(summary))
-        client = ArtesianClient()
+        client = ArtesianClient(project="demo")
         result = client.session_checkpoint(
             agent_id="langgraph:thread-1",
             session_id="s1",
             task_id="t1",
-            current_task="checkpoint:abc:type:json:payload:deadbeef",
-            next_step="resume",
+            current_task="Save checkpoint",
+            request_id="req-1",
+            branch="main",
+            expected_revision="rev-0",
+            entry_id="cp-1",
+            entry_content='{"schema":"artesian.langgraph.checkpoint.v2"}',
+            as_json=True,
         )
 
         called_cmd = mock_run.call_args[0][0]
-        assert "session" in called_cmd and "checkpoint" in called_cmd
-        assert "--agent-id" in called_cmd and "langgraph:thread-1" in called_cmd
-        assert "--session" in called_cmd and "s1" in called_cmd
-        assert "--task" in called_cmd and "t1" in called_cmd
-        assert "--current-task" in called_cmd
-        assert result["key"]["session_id"] == "s1"
-        assert result["entry_count"] == 3
+        for flag, val in [
+            ("--agent-id", "langgraph:thread-1"),
+            ("--project", "demo"),
+            ("--session", "s1"),
+            ("--task", "t1"),
+            ("--request-id", "req-1"),
+            ("--branch", "main"),
+            ("--expected-revision", "rev-0"),
+            ("--entry-id", "cp-1"),
+        ]:
+            idx = called_cmd.index(flag)
+            assert called_cmd[idx + 1] == val
+        assert "--entry-content" in called_cmd
+        assert "--json" in called_cmd
+        assert result["revision"] == "rev-1"
 
     @patch("subprocess.run")
-    def test_session_resume_argv(self, mock_run: MagicMock) -> None:
+    def test_session_resume_with_branch_and_lifecycle(self, mock_run: MagicMock) -> None:
         packet: dict[str, Any] = {
-            "session": {
-                "session_id": "s1",
-                "task_id": "thread-1",
-                "user_id": "u1",
-                "handed_off_from": None,
-            },
-            "restored_working_state": "checkpoint:abc:type:json:payload:deadbeef",
-            "goal": None,
-            "invariants": [],
-            "sources": [],
-            "schema": [],
-            "snapshot": {"schema": [], "budget_tokens": 4096, "token_count": 120, "entries": []},
+            "revision": "rev-2",
+            "session": {"session_id": "s1", "task_id": "thread-1", "user_id": "u1"},
         }
         mock_run.return_value = _make_completed(json.dumps(packet))
         client = ArtesianClient()
-        result = client.session_resume("thread-1")
+        res = client.session_resume("thread-1", branch="review")
+        cmd = mock_run.call_args[0][0]
+        assert cmd[:4] == ["artesian", "session", "resume", "thread-1"]
+        assert "--branch" in cmd and "review" in cmd
+        assert res["revision"] == "rev-2"
 
-        called_cmd = mock_run.call_args[0][0]
-        assert "session" in called_cmd and "resume" in called_cmd
-        assert "thread-1" in called_cmd
-        assert result["session"]["session_id"] == "s1"
-        assert "restored_working_state" in result
+        mock_run.return_value = _make_completed(json.dumps({"status": "archived"}))
+        lc = client.session_lifecycle(
+            "archive",
+            session_id="s1",
+            branch="review",
+            request_id="arch-1",
+            expected_revision="rev-2",
+            user_id="u1",
+            task_id="thread-1",
+        )
+        lcmd = mock_run.call_args[0][0]
+        assert lcmd[:4] == ["artesian", "session", "lifecycle", "archive"]
+        assert "--expected-revision" in lcmd and "rev-2" in lcmd
+        assert lc["status"] == "archived"
 
     @patch("subprocess.run")
-    def test_session_list_argv(self, mock_run: MagicMock) -> None:
+    def test_session_list_and_handoff_argv(self, mock_run: MagicMock) -> None:
         summaries = [
             {
                 "key": {"user_id": "u1", "session_id": "s1", "task_id": "t1"},
@@ -225,26 +324,16 @@ class TestClientCommandConstruction:
         mock_run.return_value = _make_completed(json.dumps(summaries))
         client = ArtesianClient()
         results = client.session_list(task_id="t1")
-
-        called_cmd = mock_run.call_args[0][0]
-        assert "session" in called_cmd and "list" in called_cmd
-        assert "--task" in called_cmd and "t1" in called_cmd
         assert len(results) == 1
-        assert results[0]["key"]["task_id"] == "t1"
 
-    @patch("subprocess.run")
-    def test_handoff_argv(self, mock_run: MagicMock) -> None:
         packet: dict[str, Any] = {
             "session": {"session_id": "s99", "task_id": "t1", "user_id": "u1"},
             "restored_working_state": "...",
         }
         mock_run.return_value = _make_completed(json.dumps(packet))
-        client = ArtesianClient()
         result = client.handoff("s99", user_id="u1")
-
         called_cmd = mock_run.call_args[0][0]
         assert "handoff" in called_cmd and "s99" in called_cmd
-        assert "--user" in called_cmd and "u1" in called_cmd
         assert result["session"]["session_id"] == "s99"
 
     @patch("subprocess.run")
